@@ -196,6 +196,35 @@ export const getPatients = async (req, res) => {
   }
 };
 
+/**
+ * Which price list applies to a patient: 'student' or 'employee'.
+ * The account type chosen by the admin (auth user_metadata.role: student / teacher / officer / staff)
+ * is authoritative; otherwise an employee ID or a teacher/staff role means employee.
+ */
+export const derivePricingCategory = ({ accountType, role, employeeId } = {}) => {
+  const type = String(accountType || '').toLowerCase();
+  if (type === 'student') return 'student';
+  if (['teacher', 'officer', 'staff'].includes(type)) return 'employee';
+  if (employeeId) return 'employee';
+  if (['teacher', 'staff'].includes(String(role || '').toLowerCase())) return 'employee';
+  return 'student';
+};
+
+// Account type from Supabase Auth metadata; bounded so a slow Auth API never stalls a lookup.
+const lookupAccountType = async (userId) => {
+  if (!userId || typeof supabase.auth?.admin?.getUserById !== 'function') return null;
+  if (process.env.NODE_ENV === 'test') return null;
+  try {
+    const result = await Promise.race([
+      supabase.auth.admin.getUserById(userId),
+      new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
+    ]);
+    return result?.data?.user?.user_metadata?.role || null;
+  } catch {
+    return null;
+  }
+};
+
 // @desc    Search patients by roll_number, employee_id, UUID, name, or email (returns minimum necessary demographics)
 // @route   GET /api/patients/search?query=...
 export const searchPatients = async (req, res) => {
@@ -272,6 +301,12 @@ export const searchPatients = async (req, res) => {
         blood_group: matchedPatient.blood_group || 'N/A',
         guardian_name: matchedPatient.guardian_name || 'N/A',
         guardian_phone: matchedPatient.guardian_phone || 'N/A',
+        account_type: matchedPatient.account_type || null,
+        pricing_category: derivePricingCategory({
+          accountType: matchedPatient.account_type,
+          role: matchedPatient.role,
+          employeeId: matchedPatient.employee_id
+        }),
         hasClinicalRelationship,
         treatmentHistory: hasClinicalRelationship ? (matchedPatient.treatmentHistory || []) : [],
         labReports: hasClinicalRelationship ? (matchedPatient.labReports || []) : [],
@@ -440,6 +475,8 @@ export const searchPatients = async (req, res) => {
       clinicalTotalVisits = totalPrescriptionCount;
     }
 
+    const accountType = await lookupAccountType(matchedProfile?.id || patientId);
+
     const payload = {
       id: matchedProfile?.id || patientId,
       name: matchedProfile?.name || specificData?.name || 'Unknown',
@@ -454,6 +491,12 @@ export const searchPatients = async (req, res) => {
       blood_group: specificData?.blood_group || 'N/A',
       guardian_name: specificData?.guardian_name || 'N/A',
       guardian_phone: specificData?.guardian_phone || 'N/A',
+      account_type: accountType,
+      pricing_category: derivePricingCategory({
+        accountType,
+        role: matchedProfile?.role,
+        employeeId: specificData?.employee_id
+      }),
       hasClinicalRelationship,
       treatmentHistory: treatments,
       labReports,
