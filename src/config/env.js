@@ -26,6 +26,11 @@ const envSchema = z.object({
   SUPABASE_PUBLISHABLE_KEY: z.string().optional(),
   SUPABASE_JWKS_URL: z.string().url().optional(),
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+  // Proxy trust for client-IP detection (see src/config/rateLimits.js). Default: 1 in production.
+  TRUST_PROXY: z.string().optional(),
+  // Forward the end-user IP to Supabase Auth (Sb-Forwarded-For) so its per-IP sign-in limit applies
+  // per user instead of to this server. Requires an sb_secret_ key and the project setting enabled.
+  SUPABASE_FORWARD_CLIENT_IP: z.enum(['true', 'false']).optional().default('false'),
 });
 
 const parseEnv = () => {

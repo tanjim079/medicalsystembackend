@@ -12,6 +12,8 @@ services:
         value: 20.x
       - key: NODE_ENV
         value: production
+      - key: TRUST_PROXY
+        value: 1 # Render's proxy is one hop; never "true" (X-Forwarded-For is appended, so spoofable)
       - key: PORT
         value: 10000 # Render assigns a port, our code reads process.env.PORT
       - key: SUPABASE_URL

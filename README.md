@@ -73,7 +73,17 @@ Requests follow the path **route → middleware (`requireAuth`, `requireRole`, `
 - **Record-level authorization** (`src/services/recordAuthorization.js`): patients can read only their own records, doctors only records of patients linked to them, and admins all records. Any other role is denied by default (fail closed).
 - **RBAC:** `requireRole([...])` guards every write endpoint.
 - **Separate Supabase clients:** a service-role client runs database queries, and an isolated publishable-key client runs sign-in, sign-up and refresh, so user tokens never overwrite service credentials.
-- **Hardening:** Helmet headers, rate limiting, Zod input validation, `Cache-Control: no-store` on API responses, and test hooks that throw if called in production.
+- **Hardening:** Helmet headers, rate limiting (see below), Zod input validation, `Cache-Control: no-store` on API responses, and test hooks that throw if called in production.
+
+### Rate limiting and client IPs
+
+Configured in `src/config/rateLimits.js` and `src/middleware/rateLimiters.js`. The store is in-memory, so counters reset on restart and are per instance (fine for one Render instance; use a shared store such as Redis before scaling out).
+
+- **Client IP:** Render's proxy appends to `X-Forwarded-For`, so the app trusts exactly one proxy hop (`TRUST_PROXY=1` by default in production). The client-supplied part of the header is ignored, so it cannot be spoofed. `GET /api/admin/client-ip` (admin only) shows how the server sees you, for checking after a deploy.
+- **Login:** only *failed* sign-ins count, from three angles: 5 per account per IP (stops one person guessing one password), 30 per account across IPs (distributed guessing), and 100 per IP across accounts (credential stuffing; high enough for a shared campus network). All windows are 15 minutes. Successful logins, our own 429s, and upstream errors never use up attempts.
+- **General API:** 1000 requests per 15 min per signed-in session (keyed by the access token, so students behind one campus NAT don't share a bucket), 300 per anonymous IP, and a 6000-per-IP ceiling for everything. `/auth/*` routes have their own limiters and are not double-counted.
+- **Responses:** every 429 has a `Retry-After` header (exposed via CORS) and a JSON body `{ error, code, retryAfter }`.
+- **Supabase's own limit:** Supabase Auth limits sign-ins per IP (30 per 5 min by default). Because the backend signs users in, Supabase sees Render's IP for everyone. Set `SUPABASE_FORWARD_CLIENT_IP=true` to send each user's IP via the `Sb-Forwarded-For` header (requires an `sb_secret_...` key and IP forwarding enabled in the Supabase project). If Supabase throttles anyway, users get a 429 with a 60-second retry instead of an opaque error.
 
 ### Roles
 
@@ -154,6 +164,9 @@ The API runs at `http://localhost:5000`, and the Swagger docs are at `http://loc
 | `SUPABASE_JWKS_URL` | Optional | Custom JWKS endpoint for JWT verification |
 | `PORT` | Optional | Server port (default `5000`) |
 | `NODE_ENV` | Optional | `development` \| `production` \| `test` |
+| `TRUST_PROXY` | Optional | Proxy hops to trust for client IPs. Default `1` in production (Render), off otherwise. Never use `true`. |
+| `SUPABASE_FORWARD_CLIENT_IP` | Optional | `true` to forward user IPs to Supabase Auth (needs an `sb_secret_` key + project setting). Default `false`. |
+| `RATE_LIMIT_*` | Optional | Tune any limit without a code change, e.g. `RATE_LIMIT_LOGIN_FAILS_PER_ACCOUNT_IP=5`. Full list in `src/config/rateLimits.js`. |
 
 ```env
 PORT=5000
@@ -324,6 +337,7 @@ The service is deployed on **Render** using `render.yaml`:
 - Health check: `/health`
 - Node 20.x, `NODE_ENV=production`
 - Set `SUPABASE_URL` and `SUPABASE_SECRET_KEY` (and ideally `SUPABASE_PUBLISHABLE_KEY`) in the Render dashboard.
+- After deploying, sign in as an admin and open `GET /api/admin/client-ip`: `ip` should be your own public IP. If it shows a private or Render address instead, raise `TRUST_PROXY` by one and check again.
 
 Then set the frontend's `VITE_API_URL` to `https://<your-service>.onrender.com/api`.
 
