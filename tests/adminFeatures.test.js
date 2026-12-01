@@ -474,6 +474,38 @@ describe('Admin module — stats, user management, catalog & inventory', () => {
     assert.equal(anon.statusCode, 401);
   });
 
+  const dhaka = (offsetMin) => {
+    // Local clinic (UTC+6) date and 12-hour time, offsetMin minutes from now.
+    const d = new Date(Date.now() + offsetMin * 60000 + 6 * 3600000);
+    const h = d.getUTCHours(); const m = d.getUTCMinutes();
+    const h12 = h % 12 || 12;
+    return {
+      date: d.toISOString().slice(0, 10),
+      time: `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${h >= 12 ? 'PM' : 'AM'}`
+    };
+  };
+  const apptBody = (when) => ({
+    patientId: STUDENT_ID, patientName: 'Student', doctorId: 'doc-a', doctorName: 'Dr. A',
+    status: 'pending', symptoms: 'Fever', ...when
+  });
+
+  test('POST /api/appointments refuses a time that has already passed', async () => {
+    results = { appointments: { data: [{ id: 'ap1' }], error: null } };
+    const res = await call('POST', '/api/appointments', studentToken, apptBody(dhaka(-20)));
+    assert.equal(res.statusCode, 400);
+    assert.match(res.json.error, /already passed/);
+    assert.ok(!calls.some((c) => c.table === 'appointments'), 'nothing is written');
+  });
+
+  test('POST /api/appointments accepts a later time and rejects malformed times', async () => {
+    const later = dhaka(120);
+    results = { appointments: { data: [{ id: 'ap1', ...apptBody(later) }], error: null } };
+    const ok = await call('POST', '/api/appointments', studentToken, apptBody(later));
+    assert.equal(ok.statusCode, 201);
+    const bad = await call('POST', '/api/appointments', studentToken, apptBody({ date: later.date, time: 'whenever' }));
+    assert.equal(bad.statusCode, 400);
+  });
+
   test('Billing records are restricted to admins and receptionists', async () => {
     const res = await call('GET', '/api/billing', studentToken);
     assert.equal(res.statusCode, 403);
