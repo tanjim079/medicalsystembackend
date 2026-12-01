@@ -7,7 +7,7 @@ import app from '../src/app.js';
 import { env } from '../src/config/env.js';
 import { setTestJwks, setTestProfiles, setTestSessionValidator, clearRoleCache } from '../src/services/authService.js';
 import { setTestMedicinesData } from '../src/controllers/medicineController.js';
-import { setTestPatientsData } from '../src/controllers/patientController.js';
+import { setTestPatientsData, derivePricingCategory } from '../src/controllers/patientController.js';
 import supabase, { setTestAuthHandlers, setTestDbHandler } from '../src/config/supabase.js';
 
 // In-memory HTTP dispatcher for Express
@@ -534,6 +534,29 @@ describe('Admin module — stats, user management, catalog & inventory', () => {
     assert.deepEqual(res.json.treatmentHistory, [], 'no medical history for reception');
     assert.deepEqual(res.json.labReports, []);
     assert.equal(res.json.hasClinicalRelationship, false);
+  });
+
+  test('patient lookup reports which price list applies', async () => {
+    setTestPatientsData({
+      ...teacherRecord,
+      'st-1': { id: 'st-1', name: 'Student One', role: 'patient', roll_number: '2204002', account_type: 'student' },
+      'of-1': { id: 'of-1', name: 'Officer One', role: 'patient', roll_number: 'OFF-17', account_type: 'officer' },
+    });
+    const teacher = await call('GET', '/api/patients/search?query=MFS&exact=true', receptionToken);
+    assert.equal(teacher.json.pricing_category, 'employee');
+    const student = await call('GET', '/api/patients/search?query=2204002&exact=true', receptionToken);
+    assert.equal(student.json.pricing_category, 'student');
+    const officer = await call('GET', '/api/patients/search?query=OFF-17&exact=true', receptionToken);
+    assert.equal(officer.json.pricing_category, 'employee', 'officers are stored as patient role but pay employee rates');
+  });
+
+  test('derivePricingCategory rules', () => {
+    assert.equal(derivePricingCategory({ accountType: 'student' }), 'student');
+    assert.equal(derivePricingCategory({ accountType: 'teacher' }), 'employee');
+    assert.equal(derivePricingCategory({ accountType: 'officer', role: 'patient' }), 'employee');
+    assert.equal(derivePricingCategory({ role: 'patient', employeeId: 'MFS' }), 'employee');
+    assert.equal(derivePricingCategory({ role: 'teacher' }), 'employee');
+    assert.equal(derivePricingCategory({ role: 'patient' }), 'student');
   });
 
   test('exact search never selects a patient by partial name; normal search still can', async () => {
