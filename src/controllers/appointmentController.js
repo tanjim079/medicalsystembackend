@@ -1,4 +1,5 @@
 import supabase from '../config/supabase.js';
+import { appointmentInstant } from '../services/appointmentTime.js';
 import { resolveTargetPatientIdentifiers, getUserPatientIdentifiers } from '../services/recordAuthorization.js';
 
 const unpackSymptoms = (record) => {
@@ -90,6 +91,17 @@ export const getAppointments = async (req, res) => {
 export const createAppointment = async (req, res) => {
   try {
     const payload = { ...req.body };
+
+    // Reject malformed or already-passed times (checked on the clinic's clock, not the browser's).
+    const instant = appointmentInstant(payload.date, payload.time);
+    if (!instant) {
+      return res.status(400).json({ error: 'Please provide a valid appointment date (YYYY-MM-DD) and time.' });
+    }
+    if (instant.getTime() <= Date.now()) {
+      return res.status(400).json({
+        error: 'That appointment time has already passed. Please choose a later time slot.'
+      });
+    }
 
     if (!payload.type) {
       payload.type = 'General';
