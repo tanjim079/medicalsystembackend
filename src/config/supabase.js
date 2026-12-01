@@ -34,6 +34,36 @@ export const authClient = createClient(supabaseUrl, pubKey, {
   }
 });
 
+/**
+ * Options for a short-lived Auth client that tells Supabase the end user's IP via Sb-Forwarded-For,
+ * so Supabase's per-IP sign-in rate limit applies per user rather than to this server's single IP.
+ * Supabase only honours the header with a secret API key (sb_secret_...) and when IP forwarding is
+ * enabled for the project; it is therefore opt-in via SUPABASE_FORWARD_CLIENT_IP=true.
+ */
+export const forwardingClientOptions = (clientIp) => ({
+  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  global: { headers: { 'Sb-Forwarded-For': clientIp } },
+  realtime: { transport: ws },
+});
+
+export const isClientIpForwardingEnabled = () =>
+  env.SUPABASE_FORWARD_CLIENT_IP === 'true' && /^sb_secret_/.test(env.SUPABASE_SECRET_KEY || '');
+
+/**
+ * Password sign-in. Uses a dedicated per-request client when IP forwarding is enabled, so the
+ * shared service client's session/auth headers are never touched by a user login.
+ */
+export const signInWithPasswordForClient = async (credentials, clientIp) => {
+  if (process.env.NODE_ENV !== 'production' && testAuthHandlers?.signInWithPassword) {
+    return testAuthHandlers.signInWithPassword(credentials, clientIp);
+  }
+  if (clientIp && isClientIpForwardingEnabled()) {
+    const client = createClient(supabaseUrl, env.SUPABASE_SECRET_KEY, forwardingClientOptions(clientIp));
+    return client.auth.signInWithPassword(credentials);
+  }
+  return authClient.auth.signInWithPassword(credentials);
+};
+
 // Test mock hooks for deterministic offline testing (strictly disabled in production)
 let testAuthHandlers = null;
 let testDbHandler = null;

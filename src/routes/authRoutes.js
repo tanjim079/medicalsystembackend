@@ -2,6 +2,7 @@ import express from 'express';
 import { signup, login, refreshToken } from '../controllers/authController.js';
 import { validateRequest } from '../middleware/validateRequest.js';
 import { signupSchema, loginSchema } from '../validators/authValidators.js';
+import { loginLimiters, refreshLimiter, signupLimiter } from '../middleware/rateLimiters.js';
 
 const router = express.Router();
 
@@ -38,7 +39,7 @@ const router = express.Router();
  *       400:
  *         description: Bad request
  */
-router.post('/signup', validateRequest(signupSchema), signup);
+router.post('/signup', signupLimiter, validateRequest(signupSchema), signup);
 
 /**
  * @swagger
@@ -68,7 +69,8 @@ router.post('/signup', validateRequest(signupSchema), signup);
  *       401:
  *         description: Unauthorized
  */
-router.post('/login', validateRequest(loginSchema), login);
+// Failed-attempt limiters run first so brute force is stopped before reaching Supabase.
+router.post('/login', ...loginLimiters, validateRequest(loginSchema), login);
 
 /**
  * @swagger
@@ -95,6 +97,6 @@ router.post('/login', validateRequest(loginSchema), login);
  *       401:
  *         description: Invalid or expired refresh token
  */
-router.post('/refresh', refreshToken);
+router.post('/refresh', refreshLimiter, refreshToken);
 
 export default router;
