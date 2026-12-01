@@ -213,6 +213,14 @@ export const searchPatients = async (req, res) => {
     if (!query) {
       return res.status(400).json({ error: 'Search query parameter is required' });
     }
+    // The query is interpolated into PostgREST filter expressions below; allow only characters that
+    // can appear in names, IDs and emails so commas/parentheses can't alter the filter.
+    if (query.length > 120 || !/^[\p{L}\p{N}@._+\- ]+$/u.test(query)) {
+      return res.status(400).json({ error: 'Search may only contain letters, numbers, spaces and . _ + - @' });
+    }
+    // exact=true: match only an ID (UUID, roll/registration number, employee ID) or an exact email.
+    // Used by billing and pharmacy so a partial name can never select the wrong patient.
+    const exact = req.query.exact === 'true';
 
     // Fast-path test data for unit/regression tests (non-production only)
     if (process.env.NODE_ENV !== 'production' && testPatientsData) {
@@ -226,7 +234,7 @@ export const searchPatients = async (req, res) => {
           p.id?.toLowerCase() === qLower ||
           p.roll_number?.toLowerCase() === qLower ||
           p.employee_id?.toLowerCase() === qLower ||
-          p.name?.toLowerCase().includes(qLower) ||
+          (!exact && p.name?.toLowerCase().includes(qLower)) ||
           p.email?.toLowerCase() === qLower
         ) {
           matchedPatient = p;
@@ -314,11 +322,12 @@ export const searchPatients = async (req, res) => {
         patientId = teacherLookup.data.id;
         specificData = teacherLookup.data;
       } else {
-        // Fallback: search profiles table by email or name (ilike)
-        const { data: prof } = await supabase
-          .from('profiles')
-          .select('id, name, email, role')
-          .or(`email.eq.${query},name.ilike.%${query}%`)
+        // Fallback: exact email, or (when not in exact mode) a partial name match
+        const profileQuery = supabase.from('profiles').select('id, name, email, role');
+        const filtered = exact
+          ? profileQuery.eq('email', query.toLowerCase())
+          : profileQuery.or(`email.eq.${query},name.ilike.%${query}%`);
+        const { data: prof } = await filtered
           .in('role', ['patient', 'teacher', 'staff'])
           .limit(1)
           .maybeSingle();

@@ -7,6 +7,7 @@ import app from '../src/app.js';
 import { env } from '../src/config/env.js';
 import { setTestJwks, setTestProfiles, setTestSessionValidator, clearRoleCache } from '../src/services/authService.js';
 import { setTestMedicinesData } from '../src/controllers/medicineController.js';
+import { setTestPatientsData } from '../src/controllers/patientController.js';
 import supabase, { setTestAuthHandlers, setTestDbHandler } from '../src/config/supabase.js';
 
 // In-memory HTTP dispatcher for Express
@@ -74,6 +75,7 @@ const ADMIN_ID = 'e6666666-6666-6666-6666-666666666666';
 const STUDENT_ID = 'a1111111-1111-1111-1111-111111111111';
 const DOCTOR_ID = 'd4444444-4444-4444-4444-444444444444';
 const TARGET_ID = 'f7777777-7777-7777-7777-777777777777';
+const RECEPTION_ID = 'c8888888-8888-8888-8888-888888888888';
 
 // Chainable query-builder mock: records calls, resolves to the configured result.
 function makeBuilder(table, results, calls) {
@@ -105,7 +107,7 @@ describe('Admin module — stats, user management, catalog & inventory', () => {
   let keyPair;
   const kid = 'admin-test-key';
   const issuer = `${env.SUPABASE_URL}/auth/v1`;
-  let adminToken, studentToken, doctorToken;
+  let adminToken, studentToken, doctorToken, receptionToken;
   let calls;
   let results;
   const adminApiCalls = [];
@@ -132,11 +134,12 @@ describe('Admin module — stats, user management, catalog & inventory', () => {
     const jwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
     Object.assign(jwk, { kid, alg: 'ES256', use: 'sig' });
     setTestJwks({ keys: [jwk] });
-    setTestProfiles({ [ADMIN_ID]: 'admin', [STUDENT_ID]: 'student', [DOCTOR_ID]: 'doctor' });
+    setTestProfiles({ [ADMIN_ID]: 'admin', [STUDENT_ID]: 'student', [DOCTOR_ID]: 'doctor', [RECEPTION_ID]: 'receptionist' });
     setTestSessionValidator(async () => ({ valid: true }));
     adminToken = await makeToken(ADMIN_ID, 'admin');
     studentToken = await makeToken(STUDENT_ID, 'student');
     doctorToken = await makeToken(DOCTOR_ID, 'doctor');
+    receptionToken = await makeToken(RECEPTION_ID, 'receptionist');
 
     setTestAuthHandlers({
       adminCreateUser: async (attrs) => {
@@ -155,6 +158,7 @@ describe('Admin module — stats, user management, catalog & inventory', () => {
   beforeEach(() => {
     clearRoleCache();
     setTestMedicinesData(null);
+    setTestPatientsData(null);
     calls = [];
     results = {};
     adminApiCalls.length = 0;
@@ -504,6 +508,62 @@ describe('Admin module — stats, user management, catalog & inventory', () => {
     assert.equal(ok.statusCode, 201);
     const bad = await call('POST', '/api/appointments', studentToken, apptBody({ date: later.date, time: 'whenever' }));
     assert.equal(bad.statusCode, 400);
+  });
+
+  const teacherRecord = {
+    [TARGET_ID]: {
+      id: TARGET_ID, name: 'Dr. Mst. Fateha Samad', email: 'fateha@ruet.ac.bd', role: 'teacher',
+      employee_id: 'MFS', department: 'CSE', phone: '01700000000', age: 41,
+      treatmentHistory: [{ id: 'rx1', diagnosis: 'Hypertension' }], labReports: [{ id: 'lab1', testName: 'Lipid Profile' }]
+    }
+  };
+
+  test('receptionists still cannot open a full clinical record (policy unchanged)', async () => {
+    setTestPatientsData(teacherRecord);
+    const res = await call('GET', '/api/patients/MFS', receptionToken);
+    assert.equal(res.statusCode, 403);
+  });
+
+  test('receptionists can look up a patient by employee ID with demographics only', async () => {
+    setTestPatientsData(teacherRecord);
+    const res = await call('GET', '/api/patients/search?query=MFS&exact=true', receptionToken);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json.name, 'Dr. Mst. Fateha Samad');
+    assert.equal(res.json.employee_id, 'MFS');
+    assert.equal(res.json.phone, '01700000000');
+    assert.deepEqual(res.json.treatmentHistory, [], 'no medical history for reception');
+    assert.deepEqual(res.json.labReports, []);
+    assert.equal(res.json.hasClinicalRelationship, false);
+  });
+
+  test('exact search never selects a patient by partial name; normal search still can', async () => {
+    setTestPatientsData(teacherRecord);
+    const exact = await call('GET', '/api/patients/search?query=Fateha&exact=true', receptionToken);
+    assert.equal(exact.statusCode, 404);
+    const loose = await call('GET', '/api/patients/search?query=Fateha', receptionToken);
+    assert.equal(loose.statusCode, 200);
+  });
+
+  test('exact search against the database uses an exact email filter, never a name ILIKE', async () => {
+    results = {
+      patients: { data: null, error: null },
+      teachers: { data: null, error: null },
+      profiles: (entry) => (entry.ops.some((o) => o[0] === 'eq' && o[1] === 'email')
+        ? { data: { id: TARGET_ID, name: 'Dr. Mst. Fateha Samad', email: 'fateha@ruet.ac.bd', role: 'teacher' }, error: null }
+        : { data: null, error: null })
+    };
+    const res = await call('GET', '/api/patients/search?query=Fateha%40ruet.ac.bd&exact=true', receptionToken);
+    assert.equal(res.statusCode, 200);
+    const profileOps = calls.filter((c) => c.table === 'profiles').flatMap((c) => c.ops);
+    assert.ok(!profileOps.some((o) => o[0] === 'or'), 'no name ILIKE in exact mode');
+    assert.ok(profileOps.some((o) => o[0] === 'eq' && o[1] === 'email' && o[2] === 'fateha@ruet.ac.bd'));
+  });
+
+  test('patient search rejects filter-syntax characters and stays staff-only', async () => {
+    const bad = await call('GET', `/api/patients/search?query=${encodeURIComponent('x,role.eq.admin')}`, receptionToken);
+    assert.equal(bad.statusCode, 400);
+    const student = await call('GET', '/api/patients/search?query=MFS&exact=true', studentToken);
+    assert.equal(student.statusCode, 403);
   });
 
   test('Billing records are restricted to admins and receptionists', async () => {
