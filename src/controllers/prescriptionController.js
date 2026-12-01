@@ -1,4 +1,6 @@
 import supabase from '../config/supabase.js';
+import { logger } from '../config/logger.js';
+import { calculateQuantity } from '../services/dosage.js';
 import { getUserPatientIdentifiers, resolveTargetPatientIdentifiers } from '../services/recordAuthorization.js';
 
 const unpackPrescription = (record) => {
@@ -15,7 +17,8 @@ const unpackPrescription = (record) => {
     ...record,
     problem: record.diagnosis,
     medicines,
-    tests
+    tests,
+    dispensed: record.medicines && !Array.isArray(record.medicines) ? record.medicines.dispensed || null : null
   };
 };
 
@@ -165,7 +168,15 @@ export const createPrescription = async (req, res) => {
 export const updatePrescriptionStatus = async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
+    const { status } = req.body || {};
+
+    // Dispensing must go through POST /:id/dispense so medicine stock is deducted exactly once.
+    if (status === 'dispensed') {
+      return res.status(400).json({ error: 'Use POST /api/prescriptions/:id/dispense to dispense a prescription.' });
+    }
+    if (status !== 'pending') {
+      return res.status(400).json({ error: "Status must be 'pending'" });
+    }
 
     const { data, error } = await supabase
       .from('prescriptions')
@@ -181,5 +192,191 @@ export const updatePrescriptionStatus = async (req, res) => {
     res.status(200).json(unpackPrescription(data[0]));
   } catch (error) {
     res.status(400).json({ error: error.message });
+  }
+};
+
+/* ───────────────────────── Dispensing with stock deduction ───────────────────────── */
+
+const PRESCRIPTION_COLUMNS = 'id, "patientId", "patientName", "doctorId", "doctorName", date, diagnosis, medicines, advice, status, "createdAt"';
+const MAX_QUANTITY = 10000;
+
+const loadPrescription = async (id) => {
+  const { data, error } = await supabase.from('prescriptions').select(PRESCRIPTION_COLUMNS).eq('id', id).maybeSingle();
+  if (error) throw error;
+  return data;
+};
+
+/**
+ * Matches each prescription line to an inventory medicine (by id, falling back to exact name for
+ * older prescriptions) and calculates the quantity from dosage × days.
+ */
+const buildDispensePlan = async (record) => {
+  const items = unpackPrescription(record).medicines || [];
+  const { data: inventory, error } = await supabase.from('medicines').select('id, name, stock');
+  if (error) throw error;
+  const byId = new Map((inventory || []).map((m) => [String(m.id), m]));
+  const byName = new Map((inventory || []).map((m) => [String(m.name).trim().toLowerCase(), m]));
+
+  return items.map((item, index) => {
+    const med = (item.medicineId && byId.get(String(item.medicineId))) || byName.get(String(item.name || '').trim().toLowerCase()) || null;
+    return {
+      line: index,
+      name: item.name,
+      dosage: item.dosage,
+      days: item.days,
+      medicineId: med ? String(med.id) : null,
+      inventoryName: med ? med.name : null,
+      stock: med ? Number(med.stock) || 0 : null,
+      calculatedQuantity: calculateQuantity(item.dosage, item.days),
+    };
+  });
+};
+
+const callerName = (req) => req.user?.user_metadata?.name || req.user?.email || 'Staff';
+
+// @desc    Preview quantities and stock before dispensing
+// @route   GET /api/prescriptions/:id/dispense-preview
+export const getDispensePreview = async (req, res) => {
+  try {
+    const record = await loadPrescription(req.params.id);
+    if (!record) return res.status(404).json({ error: 'Prescription not found' });
+    const plan = await buildDispensePlan(record);
+    res.status(200).json({ prescriptionId: record.id, status: record.status, items: plan });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+// @desc    Dispense a prescription and deduct medicine stock
+// @route   POST /api/prescriptions/:id/dispense   { items?: [{ line, quantity }] }
+// Quantities default to the calculated amount; the pharmacy may override any line (e.g. a full strip,
+// or what is available). Lines with no calculable amount must be given a quantity.
+export const dispensePrescription = async (req, res) => {
+  const { id } = req.params;
+  const overrides = new Map();
+  const bodyItems = Array.isArray(req.body?.items) ? req.body.items : [];
+  for (const it of bodyItems) {
+    const line = Number(it?.line);
+    const qty = Number(it?.quantity);
+    if (!Number.isInteger(line) || line < 0) return res.status(400).json({ error: 'Each item needs a valid line number' });
+    if (!Number.isInteger(qty) || qty < 0 || qty > MAX_QUANTITY) {
+      return res.status(400).json({ error: `Quantity for line ${line + 1} must be a whole number between 0 and ${MAX_QUANTITY}` });
+    }
+    overrides.set(line, qty);
+  }
+
+  let claimed = false;
+  const applied = []; // { medicineId, quantity, previousStock }
+
+  try {
+    const record = await loadPrescription(id);
+    if (!record) return res.status(404).json({ error: 'Prescription not found' });
+    if (record.status === 'dispensed') {
+      return res.status(409).json({ error: 'This prescription has already been dispensed.' });
+    }
+
+    const plan = await buildDispensePlan(record);
+    for (const line of overrides.keys()) {
+      if (line >= plan.length) return res.status(400).json({ error: `Line ${line + 1} does not exist on this prescription` });
+    }
+
+    const lines = plan.map((p) => ({ ...p, quantity: overrides.has(p.line) ? overrides.get(p.line) : p.calculatedQuantity }));
+
+    const needsQuantity = lines.filter((l) => l.quantity === null);
+    if (needsQuantity.length) {
+      return res.status(400).json({
+        error: `Enter a quantity for: ${needsQuantity.map((l) => l.name).join(', ')}`,
+        code: 'QUANTITY_REQUIRED',
+        lines: needsQuantity.map((l) => l.line),
+      });
+    }
+
+    // Combine lines that use the same inventory item, then check stock.
+    const totals = new Map();
+    for (const l of lines) {
+      if (!l.medicineId || l.quantity === 0) continue;
+      totals.set(l.medicineId, (totals.get(l.medicineId) || 0) + l.quantity);
+    }
+    const shortages = [];
+    for (const [medicineId, qty] of totals) {
+      const l = lines.find((x) => x.medicineId === medicineId);
+      if (qty > l.stock) shortages.push(`${l.inventoryName} (need ${qty}, ${l.stock} in stock)`);
+    }
+    if (shortages.length) {
+      return res.status(409).json({ error: `Not enough stock: ${shortages.join('; ')}`, code: 'INSUFFICIENT_STOCK' });
+    }
+
+    // 1. Claim the prescription so two counters can't dispense it at the same time.
+    const { data: claim, error: claimError } = await supabase
+      .from('prescriptions')
+      .update({ status: 'dispensed' })
+      .eq('id', id)
+      .neq('status', 'dispensed')
+      .select('id');
+    if (claimError) throw claimError;
+    if (!claim || claim.length === 0) {
+      return res.status(409).json({ error: 'This prescription has already been dispensed.' });
+    }
+    claimed = true;
+
+    // 2. Deduct stock; each update only applies if the stock hasn't changed since it was read.
+    for (const [medicineId, qty] of totals) {
+      const l = lines.find((x) => x.medicineId === medicineId);
+      const { data: updated, error } = await supabase
+        .from('medicines')
+        .update({ stock: l.stock - qty })
+        .eq('id', medicineId)
+        .eq('stock', l.stock)
+        .select('id, stock');
+      if (error) throw error;
+      if (!updated || updated.length === 0) {
+        const conflict = new Error(`Stock for ${l.inventoryName} changed while dispensing. Please try again.`);
+        conflict.status = 409;
+        throw conflict;
+      }
+      applied.push({ medicineId, quantity: qty, previousStock: l.stock });
+    }
+
+    // 3. Record what was given (kept inside the medicines JSON, so no schema change is needed).
+    const packed = record.medicines && !Array.isArray(record.medicines)
+      ? record.medicines
+      : { items: record.medicines || [], tests: [] };
+    const dispensed = {
+      at: new Date().toISOString(),
+      by: req.user?.id || null,
+      byName: callerName(req),
+      items: lines.map((l) => ({
+        line: l.line,
+        name: l.name,
+        medicineId: l.medicineId,
+        quantity: l.quantity,
+        calculatedQuantity: l.calculatedQuantity,
+        stockDeducted: Boolean(l.medicineId) && l.quantity > 0,
+      })),
+    };
+    const { data: saved, error: saveError } = await supabase
+      .from('prescriptions')
+      .update({ medicines: { ...packed, dispensed } })
+      .eq('id', id)
+      .select(PRESCRIPTION_COLUMNS);
+    if (saveError) logger.warn(`[Dispense] Stock deducted but record not saved for ${id}: ${saveError.message}`);
+
+    const unmatched = lines.filter((l) => !l.medicineId).map((l) => l.name);
+    res.status(200).json({
+      prescription: unpackPrescription(saved?.[0] || { ...record, status: 'dispensed', medicines: { ...packed, dispensed } }),
+      deducted: applied.map((a) => ({ medicineId: a.medicineId, quantity: a.quantity, stock: a.previousStock - a.quantity })),
+      ...(unmatched.length ? { warning: `Not in inventory, stock not changed: ${unmatched.join(', ')}` } : {}),
+    });
+  } catch (error) {
+    // Roll back anything already applied so stock and status stay consistent.
+    for (const a of applied.reverse()) {
+      await supabase.from('medicines').update({ stock: a.previousStock }).eq('id', a.medicineId)
+        .then(({ error: e }) => e && logger.error(`[Dispense] Rollback failed for medicine ${a.medicineId}: ${e.message}`));
+    }
+    if (claimed) {
+      await supabase.from('prescriptions').update({ status: 'pending' }).eq('id', id)
+        .then(({ error: e }) => e && logger.error(`[Dispense] Could not reset status for ${id}: ${e.message}`));
+    }
+    res.status(error.status || 500).json({ error: error.message });
   }
 };
