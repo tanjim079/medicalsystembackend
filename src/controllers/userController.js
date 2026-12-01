@@ -116,7 +116,7 @@ const buildPatientRow = (id, patientData) => {
  * Loads auth-level metadata (account type, ban status, last sign-in) for all users.
  * Returns an empty map if the Auth admin API is unavailable so listing still works.
  */
-const loadAuthUsers = async () => {
+export const loadAuthUsers = async () => {
   const map = new Map();
   if (typeof supabase.auth?.admin?.listUsers !== 'function') return map;
   try {
@@ -134,7 +134,7 @@ const loadAuthUsers = async () => {
   return map;
 };
 
-const isBanned = (authUser) =>
+export const isBanned = (authUser) =>
   Boolean(authUser?.banned_until && new Date(authUser.banned_until).getTime() > Date.now());
 
 const shapeUser = (profile, authUser) => {

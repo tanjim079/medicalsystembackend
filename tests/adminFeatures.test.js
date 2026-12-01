@@ -443,6 +443,37 @@ describe('Admin module — stats, user management, catalog & inventory', () => {
     assert.deepEqual(updOp[1], { designation: 'Chief MO' });
   });
 
+  test('GET /api/doctors lets patients list active doctors with public fields only', async () => {
+    results = {
+      profiles: { data: [
+        { id: 'doc-a', name: 'Dr. Azizul Islam', email: 'DOC001@ruet.ac.bd' },
+        { id: TARGET_ID, name: 'Dr. Disabled', email: 'off@ruet.ac.bd' },
+        { id: 'doc-b', name: 'Dr. Farhana Rahman', email: 'doc002@ruet.ac.bd' }
+      ], error: null },
+      staff_directory: { data: [{ email: 'doc001@ruet.ac.bd', designation: 'Chief Medical Officer' }], error: null }
+    };
+    const res = await call('GET', '/api/doctors', studentToken);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json, [
+      { id: 'doc-a', name: 'Dr. Azizul Islam', designation: 'Chief Medical Officer' },
+      { id: 'doc-b', name: 'Dr. Farhana Rahman', designation: null }
+    ]);
+    const eq = calls.find((c) => c.table === 'profiles').ops.find((o) => o[0] === 'eq');
+    assert.deepEqual(eq, ['eq', 'role', 'doctor']);
+  });
+
+  test('GET /api/doctors still works if the directory lookup fails, and requires sign-in', async () => {
+    results = {
+      profiles: { data: [{ id: 'doc-a', name: 'Dr. A', email: 'a@x.com' }], error: null },
+      staff_directory: { data: null, error: { message: 'boom' } }
+    };
+    const res = await call('GET', '/api/doctors', studentToken);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json.length, 1);
+    const anon = await call('GET', '/api/doctors');
+    assert.equal(anon.statusCode, 401);
+  });
+
   test('Billing records are restricted to admins and receptionists', async () => {
     const res = await call('GET', '/api/billing', studentToken);
     assert.equal(res.statusCode, 403);
